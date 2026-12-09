@@ -25,7 +25,9 @@ ARG GIT_COMMIT=""
 RUN if [ -n "$GIT_COMMIT" ]; then printf '%s' "$GIT_COMMIT" > COMMIT; fi
 
 ENV PORT=5000 HOME=/tmp STOCKFISH_PATH=/usr/games/stockfish CHESS_DB=/data/chess.db
-EXPOSE 5000
+# No EXPOSE on purpose: Dokku maps an exposed port to the same port on the
+# host, so nginx would serve the app on 5000 instead of 80. Without it Dokku
+# uses its default, port 80 to 5000. Compose publishes the port explicitly.
 
 # Persistent SQLite move log lives in /data (a named volume). Create it owned by
 # appuser BEFORE the volume is declared so the volume inherits that ownership on

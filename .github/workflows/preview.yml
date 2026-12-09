@@ -1,0 +1,26 @@
+# Preview environments for pull requests - calls reusable workflow from dokku-deploy-system
+name: Preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+# The repo's default token is read-only. The shared workflow comments the
+# preview URL on the PR and records deployments with this token, so it needs
+# these written out; without them that step fails with a 403.
+permissions:
+  contents: read
+  pull-requests: write
+  deployments: write
+  statuses: write
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+
+jobs:
+  preview:
+    uses: signalwire-demos/dokku-deploy-system/.github/workflows/preview.yml@main
+    secrets: inherit
+    # Optional: customize memory limit for previews
+    # with:
+    #   memory_limit: '256m'

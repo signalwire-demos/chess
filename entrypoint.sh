@@ -18,8 +18,11 @@
 set -eu
 PORT="${PORT:-5000}"
 
+# Dokku sets APP_URL (the app's public https URL) rather than
+# SWML_PROXY_URL_BASE, so use it when the latter is unset; otherwise a Dokku
+# deploy would fall through to the quick tunnel below.
 # A trailing slash would produce <base>//chess in the advertised handler URL.
-BASE="${SWML_PROXY_URL_BASE:-}"
+BASE="${SWML_PROXY_URL_BASE:-${APP_URL:-}}"
 case "$BASE" in */) BASE="${BASE%/}" ;; esac
 
 if [ -n "$BASE" ]; then
