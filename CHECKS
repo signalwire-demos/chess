@@ -1,0 +1,7 @@
+# Dokku checks these before switching traffic to a new release.
+WAIT=5
+TIMEOUT=30
+ATTEMPTS=5
+
+/health
+/ready
