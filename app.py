@@ -221,7 +221,22 @@ CHESS_GLOSSARY = {
 # ── module-level authoritative game store ────────────────────────────────────
 GAMES = {}                       # game_id -> state dict (live board authority)
 GAMES_LOCK = threading.Lock()
-_LAST_GAME_ID = {"id": None}     # fallback when a call can't supply its game_id
+from collections import OrderedDict
+
+# call_id -> game_id, so a call keeps its own game even when a request does not
+# carry the game_id. Bounded: oldest bindings drop first.
+CALL_GAMES = OrderedDict()
+CALL_GAMES_CAP = 2000
+
+
+def bind_call(call_id, gid):
+    if not call_id or not gid:
+        return
+    with GAMES_LOCK:
+        CALL_GAMES[call_id] = gid
+        CALL_GAMES.move_to_end(call_id)
+        while len(CALL_GAMES) > CALL_GAMES_CAP:
+            CALL_GAMES.popitem(last=False)
 
 # ── per-move animated GIFs (rendered server-side, overlaid in the video window) ─
 from collections import OrderedDict
@@ -492,7 +507,6 @@ def create_game(difficulty="medium", player_color="white", player_name="", mode=
     st = _new_state(difficulty, player_color, player_name, mode)
     with GAMES_LOCK:
         GAMES[gid] = st
-        _LAST_GAME_ID["id"] = gid
     db_new_game(gid, st["difficulty"], st["player_color"], st["player_name"])
     return gid, st
 
@@ -534,7 +548,10 @@ def resolve_mode(raw_data):
 
 
 def resolve_game_id(raw_data):
-    """Best-effort: find the caller's game_id, else fall back to the most recent game."""
+    """This call's game: the one it names, else the one bound to its call_id,
+    else None. Never "the most recent game": that is whoever created a game
+    last, so one visitor's call could play on (or new_game could wipe) another
+    visitor's board."""
     rd = raw_data or {}
     gd = rd.get("global_data") or {}
     cand = gd.get("game_id") or rd.get("game_id")
@@ -547,9 +564,12 @@ def resolve_game_id(raw_data):
                     break
             if cand:
                 break
-    if not cand or cand not in GAMES:
-        cand = _LAST_GAME_ID["id"]
-    return cand
+    call_id = rd.get("call_id")
+    if cand and cand in GAMES:
+        bind_call(call_id, cand)
+        return cand
+    bound = CALL_GAMES.get(call_id) if call_id else None
+    return bound if bound in GAMES else None
 
 
 # ── engine + rules helpers ───────────────────────────────────────────────────
@@ -679,6 +699,40 @@ def coach_note(fen_before, played_uci):
             f"sentence what {bs} achieves that {ps} misses, and encourage them. Say moves naturally (e.g. 'knight to c4').")
 
 
+# Speech recognition writes squares many ways: "d4", "d 4", "dee four",
+# "delta 4", "d-four". Fold every file-word + rank-word pair into "d4" before
+# matching, so "pawn to d four" means what "pawn to d4" means. Only a pair is
+# rewritten: a lone "a" or "be" stays an ordinary word.
+_FILE_WORDS = {
+    "a": "a", "ay": "a", "alpha": "a", "alfa": "a",
+    "b": "b", "bee": "b", "be": "b", "bravo": "b",
+    "c": "c", "cee": "c", "see": "c", "sea": "c", "charlie": "c",
+    "d": "d", "dee": "d", "delta": "d",
+    "e": "e", "ee": "e", "echo": "e",
+    "f": "f", "ef": "f", "eff": "f", "foxtrot": "f",
+    "g": "g", "gee": "g", "golf": "g",
+    "h": "h", "aitch": "h", "hotel": "h",
+}
+_RANK_WORDS = {
+    "1": "1", "one": "1", "won": "1",
+    "2": "2", "two": "2",
+    "3": "3", "three": "3",
+    "4": "4", "four": "4", "for": "4", "fore": "4",
+    "5": "5", "five": "5",
+    "6": "6", "six": "6",
+    "7": "7", "seven": "7",
+    "8": "8", "eight": "8", "ate": "8",
+}
+_SPOKEN_SQUARE_RE = re.compile(
+    r"\b(" + "|".join(sorted(_FILE_WORDS, key=len, reverse=True)) + r")\s*[-.]?\s*("
+    + "|".join(sorted(_RANK_WORDS, key=len, reverse=True)) + r")\b")
+
+
+def fold_spoken_squares(text):
+    """'pawn to dee four' -> 'pawn to d4' (lower-case text in, same out)."""
+    return _SPOKEN_SQUARE_RE.sub(lambda m: _FILE_WORDS[m.group(1)] + _RANK_WORDS[m.group(2)], text)
+
+
 _SQUARE_RE = re.compile(r"\b([a-h])\s?([1-8])\b")
 _CAPTURE_RE = re.compile(r"\b(takes?|taking|took|captures?|capturing|x)\b")
 _PIECE_RE = re.compile(r"\b(pawn|knight|bishop|rook|queen|king)\b")
@@ -703,6 +757,7 @@ def resolve_spoken(board, text):
     fits two moves is returned as a list so we can ask instead of refusing.
     Returns (move, alternatives)."""
     t = " " + re.sub(r"[^a-z0-9=\s']", " ", str(text).lower()) + " "
+    t = fold_spoken_squares(t)
     t = re.sub(r"\b(king|queen)'?s\b(?=\s+\w)", " ", t)   # "king's pawn" names a file
 
     promo, promo_span = None, (-1, -1)
@@ -739,8 +794,12 @@ def resolve_spoken(board, text):
         return None, []
     origin = next((s for s in squares if s != dest), None)
     # "e takes d5": a bare file before the verb is the pawn that captures.
+    # "the e pawn takes d5": a file before "pawn" names it too. A bare "a"
+    # is the article ("a pawn to d4"), so the a-file needs "the/my/your".
     fm = (re.search(r"\b([a-h])\s+(?:takes?|captures?|x)\b", t)
-          or re.search(r"\b(?:pawn|knight|bishop|rook|queen|king)\s+([a-h])\b", t))
+          or re.search(r"\b(?:pawn|knight|bishop|rook|queen|king)\s+([a-h])\b", t)
+          or re.search(r"\b(?:the|my|your)\s+([a-h])\s*-?\s*pawn\b", t)
+          or re.search(r"\b([b-h])\s*-?\s*pawn\b", t))
     origin_file = chess.FILE_NAMES.index(fm.group(1)) if fm else None
     rm = re.search(r"\b(?:pawn|knight|bishop|rook|queen|king)\s+([1-8])\b", t)
     origin_rank = int(rm.group(1)) - 1 if rm else None
@@ -774,6 +833,38 @@ def resolve_spoken(board, text):
     return None, cands
 
 
+def explain_illegal(board, text):
+    """For a move that was understood but is not legal, what the named piece
+    can actually do: 'the pawn on e3 can move to e4' beats a list of every
+    legal move. Returns a sentence, or None when the words name no piece of
+    the side to move."""
+    t = fold_spoken_squares(" " + re.sub(r"[^a-z0-9=\s']", " ", str(text).lower()) + " ")
+    pm = re.fullmatch(r"\s*p\s*([a-h][1-8])?\s*x?\s*([a-h][1-8])\s*", t)
+    if pm:                                       # "pe3d4" / "pd4" squashed forms
+        t = f" pawn {pm.group(1) or ''} to {pm.group(2)} "
+    squares = [chess.parse_square(m.group(1) + m.group(2)) for m in _SQUARE_RE.finditer(t)]
+    named = [PIECE_WORD[m.group(1)] for m in _PIECE_RE.finditer(t)]
+    mover = named[0] if named else None
+    own = [s for s in squares if (p := board.piece_at(s)) and p.color == board.turn]
+    if own:
+        sq = own[0]
+        piece = chess.piece_name(board.piece_type_at(sq))
+        dests = sorted({chess.square_name(m.to_square) for m in board.legal_moves if m.from_square == sq})
+        if not dests:
+            return f"The {piece} on {chess.square_name(sq)} has no legal moves right now."
+        return f"The {piece} on {chess.square_name(sq)} can move to {', '.join(dests)}."
+    if mover is not None and squares:
+        dest = squares[-1]
+        movers = sorted({chess.square_name(m.from_square) for m in board.legal_moves
+                         if board.piece_type_at(m.from_square) == mover})
+        piece = chess.piece_name(mover)
+        if not movers:
+            return f"None of your {piece}s can move right now."
+        return (f"No {piece} can reach {chess.square_name(dest)} right now; "
+                f"the {piece}s that can move are on {', '.join(movers)}.")
+    return None
+
+
 def parse_move(board, text):
     """Accept UCI (e2e4/e7e8q), SAN (Nf3, exd5, O-O), or spoken English.
 
@@ -799,6 +890,31 @@ def parse_move(board, text):
             return mv, []
     except Exception:
         pass
+    # An explicit pawn letter, which SAN omits but people and models write:
+    # "Pd4", "pd4", "P-d4", "Pxd5", "Pe3xd4", "pe3d4".
+    pm = re.fullmatch(r"[pP]\s*-?\s*([a-h][1-8])?\s*[-x]?\s*([a-h][1-8])\s*(=?\s*[qrbnQRBN])?[+#!?]*", t)
+    if pm:
+        frm, to = pm.group(1), pm.group(2)
+        promo = (pm.group(3) or "").replace("=", "").strip().lower()
+        try:
+            if frm:
+                mv = chess.Move.from_uci(frm + to + promo)
+                if mv in board.legal_moves:
+                    return mv, []
+            else:
+                cands = [m for m in board.legal_moves
+                         if m.to_square == chess.parse_square(to)
+                         and board.piece_type_at(m.from_square) == chess.PAWN
+                         and (not promo or m.promotion == chess.Piece.from_symbol(promo).piece_type)
+                         and (not ("x" in t.lower()) or board.is_capture(m))]
+                if len(cands) > 1 and len({(m.from_square, m.to_square) for m in cands}) == 1:
+                    cands = [m for m in cands if m.promotion in (None, chess.QUEEN)]
+                if len(cands) == 1:
+                    return cands[0], []
+                if cands:
+                    return None, cands
+        except ValueError:
+            pass
     # SAN, including the lower-cased piece letter a model often emits ("nf3").
     squashed = t.replace(" ", "")
     cands = [t, squashed, t.replace("takes", "x").replace(" ", "")]
@@ -912,10 +1028,13 @@ def do_player_then_engine(state, move_text, source="voice", game_id=None):
     if move is None and alts:
         opts = ", ".join(spoken_move(board.san(m)) for m in alts[:4])
         return False, (f"'{move_text}' fits more than one move here: {opts}. Ask the player "
-                       "which one they mean - do not pick for them."), board_payload(state, board)
+                       "which one they mean - do not pick for them, and do not start a new game."), board_payload(state, board)
     if move is None:
         sample = ", ".join(board.san(m) for m in list(board.legal_moves)[:10])
-        return False, f"'{move_text}' isn't a legal move here. Legal options include: {sample}.", board_payload(state, board)
+        why = explain_illegal(board, move_text)
+        return False, (f"'{move_text}' isn't a legal move here. " + (why + " " if why else "")
+                       + f"Legal options include: {sample}. The board is unchanged: tell the "
+                       "player, and ask for a different move. Do not start a new game."), board_payload(state, board)
 
     narrate = (source == "voice")
     ucis = [move.uci()]
@@ -1063,6 +1182,7 @@ class ChessOpponent(AgentBase):
             gid = resolve_game_id(raw_data)
             if not gid or gid not in GAMES:
                 gid, _ = create_game(player_name=resolve_player_name(raw_data))
+                bind_call((raw_data or {}).get("call_id"), gid)
             st = GAMES[gid]
             cid = (raw_data or {}).get("call_id")   # learn the live call so clicks can nudge it
             if cid:
@@ -1142,7 +1262,10 @@ class ChessOpponent(AgentBase):
 
         @self.tool(
             name="new_game",
-            description="Start a brand new game of chess.",
+            description=("Start a brand new game of chess. ONLY when the player explicitly asks "
+                         "to start over or play a new game. Never after a move was illegal, "
+                         "misheard or ambiguous: that wipes the board they are playing. Ask "
+                         "them to repeat or choose a move instead."),
             parameters={
                 "type": "object",
                 "properties": {
@@ -1166,7 +1289,7 @@ class ChessOpponent(AgentBase):
                 gid = uuid.uuid4().hex[:12]
             with GAMES_LOCK:
                 GAMES[gid] = state
-                _LAST_GAME_ID["id"] = gid
+            bind_call((raw_data or {}).get("call_id"), gid)
             db_new_game(gid, state["difficulty"], state["player_color"], state["player_name"])
             board = chess.Board(state["fen"])
             msg = "New game! You're playing White. Your move." if state["player_color"] == "white" \
